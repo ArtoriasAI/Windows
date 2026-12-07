@@ -243,6 +243,8 @@ private:
     int                           m_virt_first_visible_row = -1;
     QTimer*                       m_fs_add_timer = nullptr;  // debounce dodawania nowych plików
     int                           m_fs_add_retry = 0;
+    QString                       m_fs_poll_sig;
+    QString                       m_fs_poll_dir;
     // ── Ręczna kolejność zdjęć (przeciąganie w obrębie folderu) ──
     using SortCmp = std::function<bool(const ScannedFile&, const ScannedFile&)>;
     SortCmp make_sort_cmp(SortMode mode) const;
