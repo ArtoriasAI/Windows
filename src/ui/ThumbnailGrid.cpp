@@ -354,14 +354,14 @@ ThumbnailGrid::ThumbnailGrid(ThumbWorker* worker, QWidget* parent)
         // Uwaga: pomiń jeśli to rename (m_all_files już ma nową ścieżkę dla tego pliku)
         QSet<QString> current_on_disk;
         QDir d(m_current_dir);
-        for (const QString& f : d.entryList(QDir::Files))
+        for (const QString& f : d.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot))
             current_on_disk.insert(d.filePath(f));
 
         QStringList missing;
         for (const auto& f : m_all_files) {
             // Sprawdź przez m_all_files (już zaktualizowane przez rename)
             // a nie przez exists — żeby nie usunąć przy rename
-            if (!f.is_dir && !current_on_disk.contains(f.path))
+            if (!current_on_disk.contains(f.path))
                 missing << f.path;
         }
         if (!missing.isEmpty()) {
@@ -381,6 +381,26 @@ ThumbnailGrid::ThumbnailGrid(ThumbWorker* worker, QWidget* parent)
         }
         m_fs_add_timer->start();
     });
+
+    // Zapasowe odpytywanie — QFileSystemWatcher bywa zawodny (Wayland/Windows/sieć,
+    // zmiany z innych programów). Gdy zmieni się liczba wpisów lub czas folderu,
+    // wywołujemy tę samą obsługę co watcher.
+    auto* poll = new QTimer(this);
+    poll->setInterval(1500);
+    QObject::connect(poll, &QTimer::timeout, this, [this]() {
+        if (m_collection_mode || m_current_dir.isEmpty() || !isVisible()) return;
+        if (m_fs_watcher && m_fs_watcher->signalsBlocked()) return;
+        const QDir d(m_current_dir);
+        const QString sig = QString::number(d.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot).size())
+            + "|" + QString::number(QFileInfo(m_current_dir).lastModified().toMSecsSinceEpoch());
+        if (m_fs_poll_sig.isEmpty() || m_fs_poll_dir != m_current_dir) {
+            m_fs_poll_sig = sig; m_fs_poll_dir = m_current_dir; return;
+        }
+        if (sig == m_fs_poll_sig) return;
+        m_fs_poll_sig = sig;
+        if (m_fs_watcher) emit m_fs_watcher->directoryChanged(m_current_dir);
+    });
+    poll->start();
 }
 
 void ThumbnailGrid::add_new_files_from_disk() {
@@ -392,10 +412,12 @@ void ThumbnailGrid::add_new_files_from_disk() {
     const QDateTime now = QDateTime::currentDateTime();
     QList<ScannedFile> added;
     bool too_fresh = false;
-    const auto infos = QDir(m_current_dir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+    const auto infos = QDir(m_current_dir).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QFileInfo& fi : infos) {
         const QString p = fi.absoluteFilePath();
-        if (known.contains(p) || !FileScanner::is_supported(p)) continue;
+        if (known.contains(p)) continue;
+        if (fi.isDir()) { added << FileScanner::make_dir_entry(fi); continue; }
+        if (!FileScanner::is_supported(p)) continue;
         // Plik jeszcze się zapisuje — sprawdź ponownie za chwilę
         if (fi.size() == 0 || fi.lastModified().msecsTo(now) < 400) { too_fresh = true; continue; }
         added << FileScanner::file_entry(p);
@@ -1697,6 +1719,7 @@ void ThumbnailGrid::on_rename_requested(const QString& old_path,
             // Rollback UI — plik się nie zmienił
             // Rollback — cofnij UI z powrotem do starej ścieżki
             emit rename_completed(new_path, old_path);  // odwrotna kolejność = rollback
+            emit watcher_unblock();
             return;
         }
 
@@ -2622,7 +2645,7 @@ void ThumbnailGrid::remove_items_in_place(const QStringList& paths) {
 
     int prev_idx = -1;
     for (int i = 0; i < m_visible.size(); ++i) {
-        if (paths.contains(m_visible[i].path)) { prev_idx = qMax(0, i - 1); break; }
+        if (paths.contains(m_visible[i].path)) { prev_idx = i; break; }  // pierwszy usuwany; po usunięciu jego indeks wskazuje następne zdjęcie
     }
 
     for (const QString& path : paths) {
