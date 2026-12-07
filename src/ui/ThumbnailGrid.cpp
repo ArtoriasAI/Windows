@@ -1,3 +1,5 @@
+#include <memory>
+#include <functional>
 #include <QDateTime>
 #include <QPointer>
 #include <QPixmapCache>
@@ -347,8 +349,8 @@ ThumbnailGrid::ThumbnailGrid(ThumbWorker* worker, QWidget* parent)
     // QFileSystemWatcher — obserwuje aktualny folder i wykrywa zewnętrzne zmiany
     // (np. przeniesienie pliku przez Dolphin menu "Przenieś" bez drag)
     m_fs_watcher = new QFileSystemWatcher(this);
-    QObject::connect(m_fs_watcher, &QFileSystemWatcher::directoryChanged,
-                     this, [this](const QString& dir) {
+    auto on_dir_changed = std::make_shared<std::function<void(const QString&)>>();
+    *on_dir_changed = [this](const QString& dir) {
         if (QDir::cleanPath(dir) != QDir::cleanPath(m_current_dir)) return;
         // Folder się zmienił — sprawdź które pliki zniknęły
         // Uwaga: pomiń jeśli to rename (m_all_files już ma nową ścieżkę dla tego pliku)
@@ -380,25 +382,28 @@ ThumbnailGrid::ThumbnailGrid(ThumbWorker* worker, QWidget* parent)
                              this, &ThumbnailGrid::add_new_files_from_disk);
         }
         m_fs_add_timer->start();
-    });
+    };
+    QObject::connect(m_fs_watcher, &QFileSystemWatcher::directoryChanged,
+                     this, [on_dir_changed](const QString& dir) { (*on_dir_changed)(dir); });
 
     // Zapasowe odpytywanie — QFileSystemWatcher bywa zawodny (Wayland/Windows/sieć,
     // zmiany z innych programów). Gdy zmieni się liczba wpisów lub czas folderu,
     // wywołujemy tę samą obsługę co watcher.
     auto* poll = new QTimer(this);
     poll->setInterval(1500);
-    QObject::connect(poll, &QTimer::timeout, this, [this]() {
+    auto poll_state = std::make_shared<std::pair<QString, QString>>();  // {sig, dir}
+    QObject::connect(poll, &QTimer::timeout, this, [this, on_dir_changed, poll_state]() {
         if (m_collection_mode || m_current_dir.isEmpty() || !isVisible()) return;
         if (m_fs_watcher && m_fs_watcher->signalsBlocked()) return;
         const QDir d(m_current_dir);
         const QString sig = QString::number(d.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot).size())
             + "|" + QString::number(QFileInfo(m_current_dir).lastModified().toMSecsSinceEpoch());
-        if (m_fs_poll_sig.isEmpty() || m_fs_poll_dir != m_current_dir) {
-            m_fs_poll_sig = sig; m_fs_poll_dir = m_current_dir; return;
+        if (poll_state->first.isEmpty() || poll_state->second != m_current_dir) {
+            poll_state->first = sig; poll_state->second = m_current_dir; return;
         }
-        if (sig == m_fs_poll_sig) return;
-        m_fs_poll_sig = sig;
-        if (m_fs_watcher) emit m_fs_watcher->directoryChanged(m_current_dir);
+        if (sig == poll_state->first) return;
+        poll_state->first = sig;
+        (*on_dir_changed)(m_current_dir);
     });
     poll->start();
 }
@@ -416,7 +421,11 @@ void ThumbnailGrid::add_new_files_from_disk() {
     for (const QFileInfo& fi : infos) {
         const QString p = fi.absoluteFilePath();
         if (known.contains(p)) continue;
-        if (fi.isDir()) { added << FileScanner::make_dir_entry(fi); continue; }
+        if (fi.isDir()) { {
+                ScannedFile d; d.path = fi.absoluteFilePath(); d.name = fi.fileName();
+                d.mtime = fi.lastModified().toSecsSinceEpoch(); d.is_dir = true;
+                added << d; continue;
+            } }
         if (!FileScanner::is_supported(p)) continue;
         // Plik jeszcze się zapisuje — sprawdź ponownie za chwilę
         if (fi.size() == 0 || fi.lastModified().msecsTo(now) < 400) { too_fresh = true; continue; }
